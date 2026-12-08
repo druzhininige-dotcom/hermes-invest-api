@@ -169,6 +169,11 @@ def цена(uid: str) -> float | None:
         if not цены:
             return None
         п = цены[0].get("price") or {}
+        # Т-Инвестиции отдают цену вложенным объектом Quotation: {units, nano}.
+        # При чтении напрямую (без moneyValue) поле price может быть пустым —
+        # тогда читаем сумму из корня ответа.
+        if not п:
+            п = цены[0]
         return int(п.get("units", 0)) + п.get("nano", 0) / 1e9
     return _кэш("цена:" + uid, _читать)
 
