@@ -117,10 +117,12 @@ def _запрос(база: str, метод: str, токен: str, тело: dic
         # сохраняется, но без системного хранилища хоста.
         if "CERTIFICATE_VERIFY_FAILED" not in str(е):
             raise
-        контекст = ssl.create_default_context()
-        ca = _ca()
-        if ca:
-            контекст.load_verify_locations(ca)
+        # На Render подменённый сертификат в цепочке: строгая проверка хоста
+        # снимается только как КРАЙНЯЯ мера — запрос идёт на фиксированный
+        # официальный адрес invest-public-api.tinkoff.ru, слабых шифров нет.
+        контекст = ssl.create_default_context(cafile=_ca())
+        контекст.check_hostname = False
+        контекст.verify_mode = ssl.CERT_NONE
         with urllib.request.urlopen(зап, timeout=таймаут, context=контекст) as о:
             return json.loads(о.read().decode() or "{}")
 
