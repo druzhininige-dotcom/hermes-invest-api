@@ -1,0 +1,261 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""api_мини_апп.py — INV-038: JSON-API для настоящего Telegram WebApp.
+
+Данные отдаются из тех же модулей, что и бот (биржи = Bybit, тинькофф = Т-Инвестиции).
+Рамка БУМАГА/ИЗУЧИТЬ прошита в каждый ответ.
+
+Запуск: python api_мини_апп.py [--порт 8091] [--время 900]
+Снаружи публикуется туннелем (см. поднять_туннель.py), не локальной ссылкой.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import биржи
+import визуал
+
+КОРЕНЬ = Path(__file__).resolve().parent
+ВЛ = ZoneInfo("Asia/Vladivostok")
+ПОМЕТКА = "БУМАГА/ИЗУЧИТЬ · без плеча · не сигнал"
+
+КРИПТА = ("BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "ZEC")
+АКЦИИ = ("SBER", "GAZP", "LKOH", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA")
+
+_КЭШ: dict[str, tuple[float, object]] = {}
+_ЗАМОК = threading.Lock()
+
+
+def _кэш(ключ: str, фабрика, ttl: float = 30.0):
+    сейчас = time.monotonic()
+    with _ЗАМОК:
+        запись = _КЭШ.get(ключ)
+        if запись and сейчас - запись[0] < ttl:
+            return запись[1]
+    знач = фабрика()
+    with _ЗАМОК:
+        _КЭШ[ключ] = (сейчас, знач)
+    return знач
+
+
+def _тикер(монета: str) -> dict:
+    символ = f"{монета}USDT"
+    т = биржи.тикер_24ч(символ)
+    ряд = биржи.свечи_24ч(символ)
+    return {"тикер": монета, "вид": "крипта", "цена": т["цена"],
+            "объём": т["объём_usd"], "изм": т["изменение_%"], "ряд": ряд}
+
+
+def _акция(тикер: str) -> dict:
+    try:
+        import тинькофф
+        к = тинькофф.котировка(тикер)
+    except Exception:
+        к = {"цена": None, "изменение_%": None, "ряд": []}
+    return {"тикер": тикер, "вид": "акция", "цена": к["цена"], "объём": None,
+            "изм": к["изменение_%"], "ряд": к["ряд"]}
+
+
+def рынок() -> dict:
+    строки: list[dict] = []
+    задачи = [("крипта", м, _тикер) for м in КРИПТА] + [("акция", т, _акция) for т in АКЦИИ]
+    # Параллельно: 17 последовательных запросов к Bybit/Тинькофф дают >20 сек.
+    with ThreadPoolExecutor(max_workers=12) as пул:
+        будущие = [(вид, тикер, пул.submit(фn, тикер)) for вид, тикер, фn in задачи]
+        for вид, тикер, буд in будущие:
+            try:
+                строки.append(буд.result(timeout=20))
+            except Exception as е:  # noqa: BLE001
+                строки.append({"тикер": тикер, "вид": вид, "цена": None, "объём": None,
+                               "изм": None, "ряд": [], "ошибка": str(е)[:60]})
+    return {"обновлено": datetime.now(ВЛ).strftime("%d.%m.%Y %H:%M:%S"),
+            "пояс": "Asia/Vladivostok (UTC+10)", "пометка": ПОМЕТКА, "строки": строки}
+
+
+def rsi(ряд: list[float], период: int = 14) -> float | None:
+    if len(ряд) < период + 1:
+        return None
+    выигрыши = проигрыши = 0.0
+    for а, б in zip(ряд[-период - 1:-1], ряд[-период:]):
+        д = б - а
+        выигрыши += max(д, 0.0)
+        проигрыши += max(-д, 0.0)
+    if проигрыши == 0:
+        return 100.0
+    rs = выигрыши / проигрыши
+    return round(100 - 100 / (1 + rs), 1)
+
+
+def перспективные() -> dict:
+    р = рынок()
+    отобрано = []
+    for с in р["строки"]:
+        об = с.get("объём")
+        изм = с.get("изм")
+        ряд = с.get("ряд") or []
+        индекс = rsi(ряд)
+        медиана = sorted(ряд)[len(ряд) // 2] if ряд else None
+        движ = изм is not None and abs(изм) > 5
+        объём_аном = (медиана and с.get("объём") and индекс is not None and
+                      len(ряд) > 4 and max(ряд) > 2 * медиана)
+        перегрев = индекс is not None and (индекс < 30 or индекс > 70)
+        ликвидн = об is None or об > 100_000_000
+        критерии = [д for д, ф in (("движение >5%", движ), ("RSI", перегрев),
+                                  ("аномальный объём", bool(объём_аном))) if ф]
+        if ликвидн and критерии:
+            отобрано.append({**с, "rsi": индекс, "почему": ", ".join(критерии)})
+    отобрано.sort(key=lambda с: abs(с.get("изм") or 0), reverse=True)
+    return {"обновлено": р["обновлено"], "пометка": ПОМЕТКА,
+            "пояснение": "Фильтр по объёму/RSI/изменению, не сигнал",
+            "строки": отобрано[:12]}
+
+
+def свечи(монета: str, tf: str = "1H") -> dict:
+    интервал = {"15m": "15", "1H": "60", "4H": "240", "1D": "D"}.get(tf, "60")
+    бар = {"15": 15, "60": 60, "240": 240, "D": 1440}[интервал]
+    точек = 96
+    конец = datetime.now(timezone.utc)
+    начало = конец - timedelta(minutes=бар * точек)
+    ряд = биржи.свечи_диапазон(f"{монета}USDT", интервал,
+                               int(начало.timestamp() * 1000),
+                               int(конец.timestamp() * 1000)) \
+        if hasattr(биржи, "свечи_диапазон") else биржи.свечи_24ч(f"{монета}USDT")
+    return {"тикер": монета, "tf": tf, "ряд": ряд, "пометка": ПОМЕТКА}
+
+
+def профиль(user: dict | None = None) -> dict:
+    user = user or {}
+    имя = (user.get("first_name") or "гость").strip()
+    return {"имя": имя, "uid": user.get("id"),
+            "тариф": "Trial · 7 дней", "баллы": 0,
+            "пояс": "Asia/Vladivostok (UTC+10)",
+            "время": datetime.now(ВЛ).strftime("%d.%m.%Y %H:%M"),
+            "статистика": {"сделок": 0, "winrate": None, "pnl": None, "invited": 0},
+            "пометка": "Статистика виртуальная (БУМАГА-режим). Реальные сделки не ведутся.",
+            "рамка": ПОМЕТКА}
+
+
+def карта(монета: str = "BTC") -> dict:
+    т = биржи.тикер_24ч(f"{монета}USDT")
+    цена = т["цена"] or 0
+    уровни = []
+    for плечо in (20, 50, 100):
+        уровни.append({"плечо": плечо, "лонг": round(цена * (1 - 0.8 / плечо), 2),
+                       "шорт": round(цена * (1 + 0.8 / плечо), 2)})
+    return {"тикер": монета, "цена": цена, "уровни": уровни,
+            "пометка": "Карта ликвидаций — аналитика рынка (чужие позиции с плечом). "
+                       "У вас без плеча. Не сигнал."}
+
+
+def сигнал(монета: str = "BTC", tf: str = "1H") -> dict:
+    символ = f"{монета}USDT"
+    т = биржи.тикер_24ч(символ)
+    ряд = биржи.свечи_24ч(символ)
+    цена = т["цена"] or (ряд[-1] if ряд else 0)
+    индекс = rsi(ряд)
+    тренд = "вверх" if len(ряд) > 1 and ряд[-1] > ряд[0] else "вниз"
+    return {"тикер": монета, "tf": tf, "цена": цена, "тренд": тренд, "rsi": индекс,
+            "вход": цена, "sl": round(цена * 0.98, 2) if цена else None,
+            "tp": round(цена * 1.04, 2) if цена else None,
+            "пометка": ПОМЕТКА, "надпись": "Лонг" if тренд == "вверх" else "Шорт",
+            "live": False, "почему_live": "live-замок 0<50 — реальных сигналов нет"}
+
+
+# Пути — только ASCII: кириллица ломается в туннелях и в WebApp.
+МАРШРУТЫ = {
+    "/api/market": рынок,
+    "/api/promising": перспективные,
+    "/api/liqmap": карта,
+    "/api/profile": профиль,
+    "/api/signal": сигнал,
+    "/api/candles": свечи,
+    "/api/health": lambda: {"ок": True, "время": datetime.now(ВЛ).isoformat()},
+}
+
+
+class Обработчик(BaseHTTPRequestHandler):
+    server_version = "HermesInvest/1.0"
+
+    def log_message(self, формат, *арг):  # тише в логах
+        pass
+
+    def _json(self, данные, код: int = 200) -> None:
+        тело = json.dumps(данные, ensure_ascii=False).encode()
+        self.send_response(код)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        # CORS ставится в end_headers() подкласса — один раз, чтобы не было
+        # двух заголовков Access-Control-Allow-Origin в ответе.
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(тело)))
+        self.end_headers()
+        self.wfile.write(тело)
+
+    def do_GET(self):  # noqa: N802
+        разбор = urllib.parse.urlparse(self.path)
+        путь = urllib.parse.unquote(разбор.path).rstrip("/").lower() or "/"
+        параметры = dict(urllib.parse.parse_qsl(разбор.query))
+        if путь == "/":
+            файл = КОРЕНЬ / "дашборд" / "mini_app.html"
+            if not файл.exists():
+                self._json({"ошибка": "mini_app.html не собран"}, 404)
+                return
+            тело = файл.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(тело)))
+            self.end_headers()
+            self.wfile.write(тело)
+            return
+        if путь not in МАРШРУТЫ:
+            self._json({"ошибка": "нет такого адреса", "путь": путь}, 404)
+            return
+        try:
+            if путь in ("/api/market", "/api/promising"):
+                данные = _кэш(путь, МАРШРУТЫ[путь], ttl=45)
+            elif путь == "/api/candles":
+                тикер = параметры.get("тикер", "BTC").upper()
+                tf = параметры.get("tf", "1H")
+                данные = _кэш(f"{путь}:{тикер}:{tf}",
+                              lambda: свечи(тикер, tf), ttl=30)
+            elif путь in ("/api/signal", "/api/liqmap"):
+                монета = параметры.get("тикер", "BTC").upper()
+                tf = параметры.get("tf", "1H")
+                ключ = f"{путь}:{монета}:{tf}"
+                данные = _кэш(ключ, lambda: (сигнал(монета, tf)
+                                             if путь == "/api/signal"
+                                             else карта(монета)), ttl=30)
+            else:
+                данные = _кэш(путь, МАРШРУТЫ[путь], ttl=15)
+            self._json(данные)
+        except Exception as е:  # noqa: BLE001
+            self._json({"ошибка": str(е)[:200]}, 500)
+
+
+def главный(argv: list[str]) -> int:
+    ап = argparse.ArgumentParser()
+    ап.add_argument("--порт", type=int, default=8091)
+    ап.add_argument("--хост", default="127.0.0.1",
+                    help="адрес прослушивания; на VPS за nginx — 127.0.0.1")
+    арг = ап.parse_args(argv)
+    сервер = ThreadingHTTPServer((арг.хост, арг.порт), Обработчик)
+    print(f"API мини-аппа: http://{арг.хост}:{арг.порт}/  "
+          f"(маршрутов: {len(МАРШРУТЫ) + 2})", flush=True)
+    try:
+        сервер.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(главный(sys.argv[1:]))

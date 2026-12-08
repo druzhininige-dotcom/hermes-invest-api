@@ -1,0 +1,5 @@
+# requirements.txt — зависимости API мини-аппа для Render.com.
+# Стандартная библиотека покрывает почти всё (http.server, json, urllib).
+# Нужны только HTTP-клиент и графики для карточки сигнала.
+requests>=2.31.0
+matplotlib>=3.7.0

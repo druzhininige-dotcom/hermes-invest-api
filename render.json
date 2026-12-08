@@ -1,0 +1,8 @@
+{
+  "name": "hermes-invest-api",
+  "version": "1.0.0",
+  "description": "API мини-аппа Hermes Invest для Render.com (INV-039-alt)",
+  "buildCommand": "pip install --upgrade pip && pip install -r requirements.txt",
+  "startCommand": "python приложение_render.py",
+  "success_url": "/health"
+}
