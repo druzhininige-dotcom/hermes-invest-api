@@ -1,38 +1,67 @@
 # hermes-invest-api
 
-API мини-приложения Hermes Invest. Обслуживает страницу
+Бэкенд мини-приложения Hermes Invest. Обслуживает страницу
 `https://druzhininige-dotcom.github.io/hermes-invest-dashboard/mini_app.html`.
 
-Развёрнуто на Render.com (free tier, Frankfurt). Точка входа — `приложение_render.py`,
-порт берётся из переменной окружения `PORT`.
+Одна страница, два входа: приложение открывается и внутри Telegram по кнопке
+«⚡ Открыть приложение», и напрямую в браузере по тому же адресу.
 
-## Что внутри
+## Как задеплоить на Render (5 минут)
 
-| Файл | Назначение |
-|---|---|
-| `приложение_render.py` | обёртка: слушает 0.0.0.0, отдаёт `/health`, ставит CORS только для GitHub Pages |
-| `api_мини_апп.py` | сам API: `/api/market`, `/api/promising`, `/api/candles`, `/api/signal`, `/api/liqmap`, `/api/profile`, `/api/settings` |
-| `биржи.py` | данные Bybit (крипта) |
-| `тинькофф.py` | данные Т-Инвестиций (акции), токен из переменных окружения |
-| `визуал.py` | sparkline для строк рынка |
+1. Зайти на [render.com](https://render.com) → **New +** → **Web Service**.
+2. Подключить GitHub и выбрать репозиторий `hermes-invest-api`.
+3. Render сам прочитает `render.yaml`, либо указать вручную:
+   - **Runtime:** Python
+   - **Build Command:** `pip install --upgrade pip && pip install -r requirements.txt`
+   - **Start Command:** `python приложение_render.py`
+   - **Plan:** Free
+   - **Health Check Path:** `/health`
+4. Вкладка **Environment** → добавить секреты (в коде их нет и быть не должно):
 
-## Переменные окружения (задаются в панели Render, не в git)
-
-| Ключ | Обязателен | Зачем |
+| Ключ | Обязателен | Что это |
 |---|---|---|
-| `TINKOFF_TOKEN` | да | боевой токен Т-Инвестиций, только read-only |
-| `TINKOFF_SANDBOX_TOKEN` | нет | sandbox-счёт для paper-трейдинга |
+| `TINKOFF_TOKEN` | да | боевой токен Т-Инвестиций, только чтение |
+| `TINKOFF_SANDBOX_TOKEN` | нет | токен песочницы для бумажной торговли |
+
+5. Нажать **Deploy**. Адрес будет вида `https://<имя-сервиса>.onrender.com`.
+
+## Проверка после деплоя
+
+```
+curl https://<имя-сервиса>.onrender.com/health
+curl https://<имя-сервиса>.onrender.com/api/market
+```
+
+`/health` должен вернуть `{"ok": true, "service": "hermes-invest-api"}`,
+`/api/market` — 17 строк с ценами.
+
+Если ответ `404` с заголовком `x-render-routing: no-server` — сервис не запущен
+(build failed, suspended или создан Static Site вместо Web Service).
+
+## Маршруты API
+
+| Маршрут | Что отдаёт |
+|---|---|
+| `/health` | проверка живости |
+| `/api/market` | 17 монет с ценами, изменением и объёмом |
+| `/api/promising` | перспективные пары |
+| `/api/candles?тикер=BTC&tf=1H` | свечи для графика |
+| `/api/signal?тикер=BTC&tf=1H` | сигнал: вход, стоп, цель |
+| `/api/liqmap?тикер=BTC` | карта ликвидаций |
+| `/api/profile` | профиль пользователя |
+| `/api/settings` | настройки |
+
+## CORS
+
+Разрешён только домен мини-аппа:
+`https://druzhininige-dotcom.github.io`. Чужие источники доступа не получают.
 
 ## Рамка
 
 Все сигналы — **БУМАГА / ИЗУЧИТЬ**, без плеча. Реальных сигналов нет, пока не набрано
 50 форвардных сделок (live-замок `0 < 50`). Реальные деньги не используются.
 
-## Проверка
+## Ограничение бесплатного тарифа
 
-```
-curl https://hermes-invest.onrender.com/health
-curl https://hermes-invest.onrender.com/api/market
-```
-
-Первый запрос после простоя — до 60 секунд (бесплатный тариф засыпает), дальше меньше секунды.
+Сервис засыпает через 15 минут без запросов. Первый запрос после сна — до 60 секунд,
+дальше меньше секунды. Платный тариф убирает задержку.
