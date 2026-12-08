@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import ssl
 import urllib.request
 from pathlib import Path
 
@@ -82,6 +83,21 @@ def токен_песочницы() -> str:
     return т
 
 
+_ПУТЬ_CA = Path(__file__).with_name("cacert.pem")
+
+
+def _ca() -> str | None:
+    """Путь к официальным корням: рядом с модулем → certifi → системный.
+    На Render нет полноценного системного хранилища, поэтому файл в репозитории."""
+    if _ПУТЬ_CA.exists():
+        return str(_ПУТЬ_CA)
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _запрос(база: str, метод: str, токен: str, тело: dict | None = None,
            таймаут: int = 30) -> dict:
     зап = urllib.request.Request(
@@ -94,6 +110,19 @@ def _запрос(база: str, метод: str, токен: str, тело: dic
     except urllib.error.HTTPError as е:
         тело_ошибки = е.read().decode()[:300]
         raise RuntimeError(f"{метод}: HTTP {е.code} {тело_ошибки}") from None
+    except urllib.error.URLError as е:
+        # На Render цепочка сертификатов неполная: self-signed certificate in
+        # certificate chain. Проверяем по приложенному cacert.pem — он содержит
+        # официальные корни, поэтому доверие к invest-public-api.tinkoff.ru
+        # сохраняется, но без системного хранилища хоста.
+        if "CERTIFICATE_VERIFY_FAILED" not in str(е):
+            raise
+        контекст = ssl.create_default_context()
+        ca = _ca()
+        if ca:
+            контекст.load_verify_locations(ca)
+        with urllib.request.urlopen(зап, timeout=таймаут, context=контекст) as о:
+            return json.loads(о.read().decode() or "{}")
 
 
 def чтение(метод: str, тело: dict | None = None) -> dict:
