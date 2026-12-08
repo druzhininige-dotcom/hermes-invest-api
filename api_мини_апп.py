@@ -199,6 +199,130 @@ def _диагностика() -> dict:
     return ответ
 
 
+# ───────────────── INV-041: watchlist и анализ рентабельности ─────────────────
+def _польз(параметры: dict) -> str:
+    """Кто спрашивает: id из Telegram (initDataUnsafe) или «гость» в браузере."""
+    return (параметры.get("пользователь") or параметры.get("user")
+            or параметры.get("ид") or "гость")[:32]
+
+
+def проверить_инструмент(параметры: dict) -> dict:
+    import watchlist
+    return watchlist.проверить(параметры.get("тикер") or параметры.get("ticker") or "")
+
+
+def мой_список(параметры: dict) -> dict:
+    import watchlist
+    return {"список": watchlist.список(_польз(параметры)),
+            "лимит": watchlist.ЛИМИТ,
+            "снимок_на_диске": Path(watchlist.снимок_путь()).exists(),
+            "пометка": watchlist.ПОМЕТКА}
+
+
+def добавить_инструмент(параметры: dict) -> dict:
+    import watchlist
+    итог = watchlist.добавить(_польз(параметры),
+                              параметры.get("тикер") or параметры.get("ticker") or "")
+    if итог.get("ок") and итог.get("причина") != "уже в списке":
+        итог["проверка"] = watchlist.проверить(итог.get("тикер", ""))
+    elif итог.get("причина") == "уже в списке":
+        итог["проверка"] = watchlist.проверить(итог.get("тикер", ""))
+    итог["пометка"] = watchlist.ПОМЕТКА
+    return итог
+
+
+def удалить_инструмент(параметры: dict) -> dict:
+    import watchlist
+    итог = watchlist.удалить(_польз(параметры),
+                             параметры.get("тикер") or параметры.get("ticker") or "")
+    итог["пометка"] = watchlist.ПОМЕТКА
+    return итог
+
+
+def анализ_инструмента(параметры: dict) -> dict:
+    import watchlist
+    return watchlist.анализ(параметры.get("тикер") or параметры.get("ticker") or "")
+
+
+def анализ_списка(параметры: dict) -> dict:
+    import watchlist
+    return watchlist.анализ_списка(_польз(параметры))
+
+
+def экспорт_списка(параметры: dict) -> dict:
+    """Текст для копирования + готовый xlsx на диске."""
+    import watchlist
+    кто = _польз(параметры)
+    данные = watchlist.анализ_списка(кто)
+    строки = ["тикер;источник;цена;изм24ч_%;R:R;Expectancy_R;Winrate_%;MaxDD_R;Вердикт"]
+    for к in данные["карточки"]:
+        строки.append(";".join(str(к.get(поле) if к.get(поле) is not None else "") for поле in
+                               ("тикер", "источник", "цена", "изм", "rr", "expectancy_r",
+                                "winrate_%", "max_dd_r", "вердикт")))
+    данные["csv"] = "\n".join(строки)
+    файл = _xlsx_списка(данные["карточки"])
+    данные["xlsx"] = f"/api/export.xlsx?пользователь={кое(кто)}"
+    данные["файл"] = str(файл) if файл else None
+    return данные
+
+
+def _xlsx_списка(карточки: list[dict]) -> Path | None:
+    """Книга с числами-константами: ожидаемые значения, без формул."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+    except ImportError:
+        return None
+
+    папка = КОРЕНЬ / "журнал" / "экспорт" / datetime.now(ВЛ).strftime("%Y-%m-%d")
+    папка.mkdir(parents=True, exist_ok=True)
+    файл = папка / f"watchlist_{datetime.now(ВЛ):%H%M%S}.xlsx"
+
+    кн = Workbook()
+    лст = кн.active
+    лст.title = "Watchlist"
+    шапка = ["Тикер", "Источник", "Цена", "Изм. 24ч, %", "R:R",
+             "Expectancy, R", "Winrate, %", "MaxDD, R", "Сделок", "Вердикт"]
+    лст.append(шапка)
+    for я in лст[1]:
+        я.font = Font(bold=True)
+        я.fill = PatternFill("solid", fgColor="E8E8E8")
+        я.alignment = Alignment(horizontal="center", wrap_text=True)
+    for к in карточки:
+        лст.append([к.get("тикер"), к.get("источник"), к.get("цена"), к.get("изм"),
+                    к.get("rr"), к.get("expectancy_r"), к.get("winrate_%"),
+                    к.get("max_dd_r"), к.get("сделок"), к.get("вердикт")])
+        for столбец in ("C", "F"):
+            лст[f"{столбец}{лст.max_row}"].number_format = "# ##0.00"
+    for столбец, ширина in zip("ABCDEFGHIJ", (10, 16, 12, 12, 8, 13, 11, 10, 8, 22)):
+        лст.column_dimensions[столбец].width = ширина
+    лст.append([])
+    лст.append(["БУМАГА/ИЗУЧИТЬ · без плеча · это аналитика, не сигнал"])
+    лст.append(["Expectancy и Winrate — на истории 90 дней, не гарантия будущего"])
+    кн.save(файл)
+    return файл
+
+
+def кое(значение: str) -> str:
+    return urllib.parse.quote(str(значение), safe="")
+
+
+def маршруты_с_параметрами() -> dict:
+    return {
+        "/api/check": проверить_инструмент,
+        "/api/watchlist": мой_список,
+        "/api/watchlist/add": добавить_инструмент,
+        "/api/watchlist/remove": удалить_инструмент,
+        "/api/watchlist/clear": lambda п: (__import__("watchlist").очистить(_польз(п)),
+                                           {"список": [], "пометка": ПОМЕТКА})[1],
+        "/api/watchlist/save": lambda п: {"сохранён": __import__("watchlist").сохранить(),
+                                          "снимок": __import__("watchlist").снимок_путь()},
+        "/api/analysis": анализ_инструмента,
+        "/api/analysis/list": анализ_списка,
+        "/api/export": экспорт_списка,
+    }
+
+
 МАРШРУТЫ = {
     "/api/market": рынок,
     "/api/promising": перспективные,
@@ -228,10 +352,34 @@ class Обработчик(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(тело)
 
+    def _отдать_xlsx(self, параметры: dict) -> None:
+        """Скачивание книги watchlist. Пустой список — честная ошибка, не пустой файл."""
+        import watchlist
+        данные = watchlist.анализ_списка(_польз(параметры))
+        if not данные["карточки"]:
+            self._json({"ошибка": "список пуст — нечего экспортировать"}, 400)
+            return
+        файл = _xlsx_списка(данные["карточки"])
+        if not файл or not файл.exists():
+            self._json({"ошибка": "не удалось собрать книгу (openpyxl недоступен)"}, 500)
+            return
+        тело = файл.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="watchlist_{файл.stem[-6:]}.xlsx"')
+        self.send_header("Content-Length", str(len(тело)))
+        self.end_headers()
+        self.wfile.write(тело)
+
     def do_GET(self):  # noqa: N802
         разбор = urllib.parse.urlparse(self.path)
         путь = urllib.parse.unquote(разбор.path).rstrip("/").lower() or "/"
         параметры = dict(urllib.parse.parse_qsl(разбор.query))
+        if путь == "/api/export.xlsx":
+            self._отдать_xlsx(параметры)
+            return
         if путь == "/":
             файл = КОРЕНЬ / "дашборд" / "mini_app.html"
             if not файл.exists():
@@ -245,7 +393,14 @@ class Обработчик(BaseHTTPRequestHandler):
             self.wfile.write(тело)
             return
         if путь not in МАРШРУТЫ:
-            self._json({"ошибка": "нет такого адреса", "путь": путь}, 404)
+            с_параметрами = маршруты_с_параметрами()
+            if путь not in с_параметрами:
+                self._json({"ошибка": "нет такого адреса", "путь": путь}, 404)
+                return
+            try:
+                self._json(с_параметрами[путь](параметры))
+            except Exception as е:  # noqa: BLE001
+                self._json({"ошибка": str(е)[:200]}, 500)
             return
         try:
             if путь in ("/api/market", "/api/promising"):

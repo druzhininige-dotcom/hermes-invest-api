@@ -57,6 +57,7 @@ class ОбработчикСайта(api.Обработчик):
 
     def do_GET(self) -> None:  # noqa: N802
         путь = self.path.split("?")[0].rstrip("/")
+        # Render-проверка живости. Страницу мини-аппа отдаёт api_мини_апп (живёт на GitHub Pages).
         if путь in ("", "/health"):
             тело = b'{"ok": true, "service": "hermes-invest-api"}'
             self.send_response(200)
