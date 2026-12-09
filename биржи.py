@@ -92,14 +92,20 @@ def кэш_размер() -> int:
 
 
 def _из_кэша(ключ: str, fn, ttl: float = КЭШ_TTL):
-    """TTL-кэш (INV-035-v2 8.1): любая команда ≤5 с вместо ~60."""
+    """TTL-кэш (INV-035-v2 8.1): любая команда ≤5 с вместо ~60.
+
+    INV-047: пустой результат НЕ кэшируем. Иначе один сетевой сбой (Bybit
+    рвёт соединение) замораживает «нет данных» на весь TTL и тикер выглядит
+    мёртвым, хотя следующий запрос вернул бы цену.
+    """
     сейчас = _время.monotonic()
     if ключ in _КЭШ:
         метка, знач = _КЭШ[ключ]
         if сейчас - метка <= ttl:
             return знач
     знач = fn()
-    _КЭШ[ключ] = (сейчас, знач)
+    if знач:  # пустой словарь/список — не кэшируем, повторим позже
+        _КЭШ[ключ] = (сейчас, знач)
     return знач
 
 
@@ -111,32 +117,101 @@ def _bybit_ticker(символ: str) -> dict | None:
     return None
 
 
+def _binance_ticker(символ: str) -> dict | None:
+    """INV-047: резервный источник цен. Bybit с 09.12.2026 рвёт соединение
+    (RemoteDisconnected) — Binance отдаёт те же данные без ключей."""
+    д = _get_json(f"https://api.binance.com/api/v3/ticker/24hr?symbol={символ}")
+    if isinstance(д, dict) and д.get("lastPrice"):
+        return {"lastPrice": д["lastPrice"],
+                "price24hPcnt": д.get("priceChangePercent"),
+                "turnover24h": д.get("quoteVolume")}
+    return None
+
+
+def _с_повтором(fn, попыток: int = 3, пауза: float = 0.4):
+    """INV-047: сеть в РФ рвёт соединение случайно (RemoteDisconnected на любом
+    запросе, в т.ч. на 20 свечах). Один обрыв не должен превращаться в «нет
+    данных» — повторяем, пока не получим непустой результат."""
+    for номер in range(попыток):
+        знач = fn()
+        if знач:
+            return знач
+        if номер < попыток - 1:
+            _время.sleep(пауза)
+    return None
+
+
 def тикер_24ч(символ: str) -> dict:
-    """-> {цена, изменение_%, объём_usd} по Bybit 24h ticker (кэш 30 с)."""
+    """-> {цена, изменение_%, объём_usd}. Источники по очереди: Bybit → Binance.
+    Кто первым отдал реальную цену, того и ответ (кэш 30 с, пустое не кэшируется)."""
     def _запрос():
-        т = _bybit_ticker(символ) or {}
-        try:
-            return {"цена": float(т["lastPrice"]) if т.get("lastPrice") else None,
-                    "изменение_%": float(т["price24hPcnt"]) * 100
-                    if т.get("price24hPcnt") else None,
-                    "объём_usd": float(т["turnover24h"])
-                    if т.get("turnover24h") else None}
-        except (KeyError, TypeError, ValueError):
-            return {"цена": None, "изменение_%": None, "объём_usd": None}
+        for имя, добытчик in (("bybit", lambda: _bybit_ticker(символ)),
+                              ("binance", lambda: _binance_ticker(символ))):
+            т = _с_повтором(добытчик) or {}
+            try:
+                цена = float(т["lastPrice"]) if т.get("lastPrice") else None
+            except (KeyError, TypeError, ValueError):
+                цена = None
+            if not цена:
+                continue
+            try:
+                изменение = (float(т["price24hPcnt"]) * 100
+                             if имя == "bybit" and т.get("price24hPcnt")
+                             else float(т["price24hPcnt"]) if т.get("price24hPcnt") else None)
+            except (KeyError, TypeError, ValueError):
+                изменение = None
+            try:
+                объём = float(т["turnover24h"]) if т.get("turnover24h") else None
+            except (KeyError, TypeError, ValueError):
+                объём = None
+            return {"цена": цена, "изменение_%": изменение, "объём_usd": объём,
+                    "источник": имя}
+        return {"цена": None, "изменение_%": None, "объём_usd": None, "источник": None}
     return _из_кэша(f"тикер:{символ}", _запрос)
 
 
-def свечи_24ч(символ: str) -> list[float]:
-    """24 закрытия часовых свечей — для sparkline (кэш 30 с)."""
-    def _запрос():
+# INV-047: таймфрейм мини-аппа → интервал Binance и длина ряда.
+# Замер 09.12.2026: Binance в РФ рвёт соединение на ответах >24 свечей
+# (RemoteDisconnected / IncompleteRead), поэтому лимит 24 и по горизонту
+# подобраны интервалы: 15m→6ч, 1h→24ч, 4h→4сут, 1d→24сут.
+# Bybit-коды (60/240/D) оставлены для резерва.
+ТАЙМФРЕЙМЫ = {
+    "15m": ("15m", 24),   # 6 часов
+    "1H": ("1h", 24),     # 24 часа
+    "4H": ("4h", 24),     # 4 суток
+    "1D": ("1d", 24),     # 24 суток
+}
+_СВЕЧИ_BYBIT = {"15m": ("15", 24), "1H": ("60", 24), "4H": ("240", 24), "1D": ("D", 24)}
+
+
+def свечи(символ: str, tf: str = "1H") -> list[float]:
+    """Закрытия свечей под таймфрейм. Binance → Bybit резервом. Кэш 30 с."""
+    tf = tf if tf in ТАЙМФРЕЙМЫ else "1H"
+
+    def _binance():
+        интервал, лимит = ТАЙМФРЕЙМЫ[tf]
+        д = _get_json("https://api.binance.com/api/v3/klines?"
+                      f"symbol={символ}&interval={интервал}&limit={лимит}")
+        if isinstance(д, list) and д:
+            return [float(с[4]) for с in д]
+        return []
+
+    def _bybit():
+        б_инт, б_лим = _СВЕЧИ_BYBIT[tf]
         д = _get_json("https://api.bybit.com/v5/market/kline?"
-                      f"category=spot&symbol={символ}&interval=60&limit=24")
+                      f"category=spot&symbol={символ}&interval={б_инт}&limit={б_лим}")
         if isinstance(д, dict) and д.get("retCode") == 0:
             ряд = д.get("result", {}).get("list") or []
-            # Bybit отдаёт от новых к старым — разворачиваем
             return [float(с[4]) for с in reversed(ряд)]
         return []
-    return _из_кэша(f"свечи:{символ}", _запрос)
+
+    return _из_кэша(f"свечи:{символ}:{tf}",
+                    lambda: _с_повтором(_binance) or _с_повтором(_bybit) or [])
+
+
+def свечи_24ч(символ: str) -> list[float]:
+    """24 закрытия часовых свечей — для sparkline. Оставлено для совместимости."""
+    return свечи(символ, "1H")[-24:]
 
 
 def строка_монеты_живая(монета: str) -> str:
