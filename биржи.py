@@ -164,9 +164,8 @@ def тикер_24ч(символ: str) -> dict:
                 объём = float(т["turnover24h"]) if т.get("turnover24h") else None
             except (KeyError, TypeError, ValueError):
                 объём = None
-            return {"цена": цена, "изменение_%": изменение, "объём_usd": объём,
-                    "источник": имя}
-        return {"цена": None, "изменение_%": None, "объём_usd": None, "источник": None}
+            return {"цена": цена, "изменение_%": изменение, "объём_usd": объём}
+        return {"цена": None, "изменение_%": None, "объём_usd": None}
     return _из_кэша(f"тикер:{символ}", _запрос)
 
 
